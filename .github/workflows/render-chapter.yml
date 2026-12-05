@@ -1,0 +1,164 @@
+name: render-chapter
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Project slug (e.g. jangan-bersiul-pemakaman-magrib)"
+        required: true
+        type: string
+      chapter:
+        description: "Chapter number"
+        required: true
+        type: string
+      tar_path:
+        description: "Repo path of the staging tar (e.g. staging/jangan-bersiul-pemakaman-magrib-ch5.tar.gz)"
+        required: true
+        type: string
+      output:
+        description: "Output mp4 filename (e.g. video-jangan-bersiul-pemakaman-magrib-ch5-final.mp4)"
+        required: true
+        type: string
+      script:
+        description: "Render script filename inside the tar"
+        required: false
+        default: "render_box.py"
+        type: string
+      extra_seconds:
+        description: "Extra video seconds before the mix audio starts (e.g. 4 for a Ch1 disclaimer); frames and audio delay follow it"
+        required: false
+        default: "0"
+        type: string
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare result branch
+        run: |
+          git config user.name "muse-render"
+          git config user.email "muse-render@users.noreply.github.com"
+          git checkout -B "result/${{ inputs.project }}-ch${{ inputs.chapter }}"
+          # Drop any mp4 from a previous run on this branch: only a
+          # successful mux in this run may recreate it.
+          rm -f "work/${{ inputs.output }}"
+      - name: Install system deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcairo2-dev ffmpeg pkg-config python3-dev
+      - name: Install Python deps
+        run: python3 -m pip install --quiet pycairo Pillow numpy
+      - name: Extract staging tar
+        run: |
+          set -e
+          mkdir -p work
+          tar xzf "${{ inputs.tar_path }}" -C work
+          ls work
+          test -f "work/${{ inputs.script }}"
+          test -f work/audio.mp3
+          test -d "work/ch${{ inputs.chapter }}"
+          test -f "work/ch${{ inputs.chapter }}/beatmap-ch${{ inputs.chapter }}.md"
+      - name: Pre-generate thumbnails
+        working-directory: work
+        run: |
+          # render_box.py creates small-<img>.png thumbnails on first load;
+          # two workers doing that at once race on the same files (run 1 died
+          # on a libpng read of a half-written thumbnail). Create them once,
+          # sequentially, before the workers start.
+          python3 -c "
+          import os
+          from PIL import Image
+          ch = 'ch${{ inputs.chapter }}'
+          for name in sorted(os.listdir(ch)):
+              if name.startswith('img') and name.endswith('.png'):
+                  small = os.path.join(ch, 'small-' + name)
+                  if not os.path.exists(small):
+                      im = Image.open(os.path.join(ch, name))
+                      im.thumbnail((960, 540))
+                      im.save(small)
+          print('thumbnails ready')
+          "
+      - name: Render frames (2 workers)
+        working-directory: work
+        run: |
+          set -e
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 audio.mp3)
+          EXTRA="${{ inputs.extra_seconds }}"
+          TOTAL=$(python3 -c "import math; print(math.ceil((float('$DUR')+float('$EXTRA'))*12))")
+          HALF=$((TOTAL/2))
+          echo "dur=$DUR extra=$EXTRA total=$TOTAL half=$HALF"
+          # Each worker retries once: a transient libpng read error killed
+          # one worker in the first generic run while the other worker
+          # loaded the same files fine.
+          run_worker() {
+            local start=$1 end=$2 log=$3 attempt
+            for attempt in 1 2; do
+              if F_START=$start F_END=$end python3 "${{ inputs.script }}" "${{ inputs.chapter }}" >> "$log" 2>&1; then
+                return 0
+              fi
+              echo "worker $start-$end attempt $attempt failed, retrying in 5s..." >> "$log"
+              sleep 5
+            done
+            return 1
+          }
+          rm -f ../render-w1.log ../render-w2.log
+          run_worker 0 $((HALF-1)) ../render-w1.log &
+          P1=$!
+          sleep 3
+          run_worker $HALF $((TOTAL-1)) ../render-w2.log &
+          P2=$!
+          # Capture exits without errexit so the diagnostics below always run.
+          set +e
+          wait $P1; S1=$?
+          wait $P2; S2=$?
+          set -e
+          N=$(ls "ch${{ inputs.chapter }}/frames/"f*.png 2>/dev/null | wc -l) || N=0
+          {
+            echo "worker exits: $S1 $S2"
+            echo "frames on disk: $N (expected $TOTAL)"
+            echo "=== DIAG ==="
+            echo "pwd: $(pwd)"
+            echo "--- ls cwd ---"
+            ls -la
+            echo "--- ls ch5 in cwd ---"
+            ls -la "ch${{ inputs.chapter }}" 2>&1
+            echo "--- find f*.png from cwd ---"
+            find . -name "f*.png" 2>/dev/null | head -5
+            echo "count f*.png from cwd: $(find . -name "f*.png" 2>/dev/null | wc -l)"
+            echo "--- parent ls ---"
+            ls -la ..
+            echo "--- parent ch5/frames ---"
+            ls "../ch${{ inputs.chapter }}/frames" 2>&1 | head -5
+            echo "count parent f*.png: $(find .. -maxdepth 3 -name "f*.png" 2>/dev/null | wc -l)"
+            echo "=== END DIAG ==="
+          } | tee -a ../render-w1.log
+          cat ../render-w1.log ../render-w2.log
+          test $S1 -eq 0 && test $S2 -eq 0
+          test "$N" -eq "$TOTAL"
+      - name: Mux
+        working-directory: work
+        run: |
+          set -e
+          EXTRA="${{ inputs.extra_seconds }}"
+          if [ -n "$EXTRA" ] && [ "$EXTRA" != "0" ]; then
+            MS=$(python3 -c "print(int(float('$EXTRA')*1000))")
+            AF="-af adelay=${MS}:all=1"
+            echo "delaying audio by ${MS} ms (extra_seconds=$EXTRA)"
+          else
+            AF=""
+          fi
+          # shellcheck disable=SC2086
+          ffmpeg -y -v error -framerate 12 -i "ch${{ inputs.chapter }}/frames/f%04d.png" -i audio.mp3 -vf "fps=24,format=yuv420p" $AF -c:v libx264 -preset medium -crf 18 -c:a aac -b:a 192k -shortest -movflags +faststart "${{ inputs.output }}"
+          ffprobe -v error -show_entries stream=width,height,codec_name -show_entries format=duration,size -of default=noprint_wrappers=1 "${{ inputs.output }}"
+          touch mux.ok
+      - name: Push result
+        if: always()
+        run: |
+          git config user.name "muse-render"
+          git config user.email "muse-render@users.noreply.github.com"
+          cat render-w1.log render-w2.log > render.log 2>/dev/null || true
+          git add render.log 2>/dev/null || true
+          if [ -f work/mux.ok ] && [ -f "work/${{ inputs.output }}" ]; then git add "work/${{ inputs.output }}"; fi
+          git commit -m "Render ${{ inputs.project }} ch${{ inputs.chapter }} (generic pipeline)" || echo "nothing to commit"
+          git push --force origin "result/${{ inputs.project }}-ch${{ inputs.chapter }}"
