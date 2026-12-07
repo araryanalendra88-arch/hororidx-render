@@ -152,6 +152,16 @@ jobs:
           ffmpeg -y -v error -framerate 12 -i "ch${{ inputs.chapter }}/frames/f%04d.png" -i audio.mp3 -vf "fps=24,format=yuv420p" $AF -c:v libx264 -preset medium -crf 18 -c:a aac -b:a 192k -shortest -movflags +faststart "${{ inputs.output }}"
           ffprobe -v error -show_entries stream=width,height,codec_name -show_entries format=duration,size -of default=noprint_wrappers=1 "${{ inputs.output }}"
           touch mux.ok
+      - name: Upload result artifact
+        # Cadangan kalau `git push` gagal (repo 8,1 GB, push 32 MB kena HTTP 500
+        # 3x berturut-turut 2026-12-07 utk gedung-arsip-kota ch2/ch3): MP4 tetap
+        # bisa diunduh lewat API artefak. Retensi 7 hari cukup (diunduh <1 jam).
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.project }}-ch${{ inputs.chapter }}
+          path: work/${{ inputs.output }}
+          retention-days: 7
       - name: Push result
         if: always()
         run: |
