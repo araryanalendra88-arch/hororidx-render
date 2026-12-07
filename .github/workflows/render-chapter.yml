@@ -171,4 +171,15 @@ jobs:
           git add render.log 2>/dev/null || true
           if [ -f work/mux.ok ] && [ -f "work/${{ inputs.output }}" ]; then git add "work/${{ inputs.output }}"; fi
           git commit -m "Render ${{ inputs.project }} ch${{ inputs.chapter }} (generic pipeline)" || echo "nothing to commit"
-          git push --force origin "result/${{ inputs.project }}-ch${{ inputs.chapter }}"
+          # Push retry (2026-12-07, hororidx #24): GitHub mengembalikan HTTP 500
+          # sesekali saat push MP4 ~30 MB (ch6/7/8 putaran 1, ch4/5 retry 1 —
+          # render + mux sudah sukses, hanya push yang gagal). Coba 3x.
+          for i in 1 2 3; do
+            if git push --force origin "result/${{ inputs.project }}-ch${{ inputs.chapter }}"; then
+              echo "push ok (attempt $i)"
+              break
+            fi
+            echo "push attempt $i failed, retrying in 60s..."
+            sleep 60
+          done
+          git ls-remote --heads origin "result/${{ inputs.project }}-ch${{ inputs.chapter }}" | grep -q . || exit 1
